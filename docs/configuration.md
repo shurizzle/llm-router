@@ -88,7 +88,7 @@ The `token` value is a template. Each occurrence of a placeholder is replaced:
 | Placeholder | Expands to |
 |---|---|
 | `{env:NAME}` | The environment variable `NAME`, empty if unset. |
-| `{file:PATH}` | The file contents, surrounding whitespace trimmed. `~/` expands to `$HOME`; a relative path is resolved against the config file's directory. |
+| `{file:PATH}` | The file contents, surrounding whitespace trimmed. `~/` expands to the user's home directory (`HOME`, or `USERPROFILE` on Windows); a relative path is resolved against the config file's directory. |
 
 All other text is literal, so a plain token works too, and the placeholders can be mixed with
 literal text. An unreadable file or an unknown placeholder kind is a startup error.
@@ -206,9 +206,9 @@ validation error.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `proxy` | string | `""` | Outbound proxy URL, `http://` only, optionally with `user:password@`. Every upstream is reached with HTTP CONNECT, including plain `http://`. Empty disables it. |
-| `ca_file` | string | `""` | PEM bundle added to the native root store. A relative path resolves against the config file's directory. Empty disables it. |
+| `ca_file` | string | `""` | PEM bundle added to the native root store. A leading `~/` expands to the user's home directory (`HOME`, or `USERPROFILE` on Windows); a relative path resolves against the config file's directory. Templates are not expanded. Empty disables it. |
 
-Both fields expand `{env:NAME}` and `{file:PATH}` templates at startup.
+`proxy` expands `{env:NAME}` and `{file:PATH}` templates at startup.
 
 ```json
 "network": {

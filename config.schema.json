@@ -59,7 +59,7 @@
       "type": "object",
       "properties": {
         "ca_file": {
-          "description": "PEM bundle added to the native root store. Empty disables it.\nSupports `{env:NAME}` and `{file:PATH}` templates.",
+          "description": "PEM bundle added to the native root store. Empty disables it.\nA leading `~/` expands to `$HOME`; relative paths resolve against the config directory.",
           "type": "string",
           "default": ""
         },

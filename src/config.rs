@@ -1,5 +1,5 @@
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
@@ -49,12 +49,12 @@ pub struct NetworkConfig {
     /// Empty disables the proxy. Supports `{env:NAME}` and `{file:PATH}` templates.
     pub proxy: String,
     /// PEM bundle added to the native root store. Empty disables it.
-    /// Supports `{env:NAME}` and `{file:PATH}` templates.
+    /// A leading `~/` expands to `$HOME`; relative paths resolve against the config directory.
     pub ca_file: String,
     /// `proxy` expanded once at startup.
     #[serde(skip)]
     pub resolved_proxy: String,
-    /// `ca_file` expanded once at startup.
+    /// `ca_file` resolved to a full path once at startup.
     #[serde(skip)]
     pub resolved_ca_file: String,
 }
@@ -182,8 +182,22 @@ fn field_value(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
 }
 
+/// Expands a leading `~` followed by a separator (or alone) to the user's home directory
+/// (`HOME` on Unix, `USERPROFILE` on Windows). Left unchanged if the home is unknown.
+fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(std::path::is_separator) => {
+            match env::home_dir() {
+                Some(home) => home.join(rest.trim_start_matches(std::path::is_separator)),
+                None => PathBuf::from(path),
+            }
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
 /// Expands `{env:NAME}` and `{file:PATH}` placeholders in `s`; other text is literal.
-/// Relative file paths resolve against `base_dir`; `~/` expands to `$HOME`.
+/// Relative file paths resolve against `base_dir`; `~/` expands to the home directory.
 pub fn expand_template(s: &str, base_dir: &Path) -> Result<String, String> {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -198,12 +212,7 @@ pub fn expand_template(s: &str, base_dir: &Path) -> Result<String, String> {
         if let Some(name) = inner.strip_prefix("env:") {
             out.push_str(&env::var(name).unwrap_or_default());
         } else if let Some(path) = inner.strip_prefix("file:") {
-            let path = if path == "~" || path.starts_with("~/") {
-                format!("{}{}", env::var("HOME").unwrap_or_default(), &path[1..])
-            } else {
-                path.to_string()
-            };
-            let full = base_dir.join(&path);
+            let full = base_dir.join(expand_home(path));
             let content =
                 std::fs::read_to_string(&full).map_err(|e| format!("{}: {e}", full.display()))?;
             out.push_str(content.trim());
@@ -289,8 +298,8 @@ pub fn load_config(path: &str) -> Result<Config, String> {
 }
 
 impl Config {
-    /// Expands every template: route `auth.token`, `set_headers`, `set_fields`, and the
-    /// network `proxy` / `ca_file`.
+    /// Expands every template (route `auth.token`, `set_headers`, `set_fields`, network
+    /// `proxy`) and resolves the `ca_file` path.
     pub fn resolve_credentials(&mut self, base_dir: &Path) -> Result<(), String> {
         for r in &mut self.routes {
             let route_name = r.name.clone();
@@ -319,12 +328,14 @@ impl Config {
         }
         self.network.resolved_proxy = expand_template(&self.network.proxy, base_dir)
             .map_err(|e| format!("network.proxy: {e}"))?;
-        let ca_file = expand_template(&self.network.ca_file, base_dir)
-            .map_err(|e| format!("network.ca_file: {e}"))?;
-        self.network.resolved_ca_file = if ca_file.is_empty() || Path::new(&ca_file).is_absolute() {
-            ca_file
+        self.network.resolved_ca_file = if self.network.ca_file.is_empty() {
+            String::new()
         } else {
-            base_dir.join(&ca_file).to_string_lossy().into_owned()
+            // `join` keeps an absolute path unchanged.
+            base_dir
+                .join(expand_home(&self.network.ca_file))
+                .to_string_lossy()
+                .into_owned()
         };
         Ok(())
     }
@@ -632,7 +643,7 @@ mod tests {
         assert!(expand_template(&format!("{{file:{}/nope}}", dir.display()), base).is_err());
         assert!(expand_template("{yaml:x}", base).is_err());
 
-        let home = std::path::PathBuf::from(env::var("HOME").expect("HOME"));
+        let home = env::home_dir().expect("home dir");
         std::fs::write(home.join(".llm-router-tpl-test"), "home").expect("write home file");
         assert_eq!(
             expand_template("{file:~/.llm-router-tpl-test}", base).unwrap(),
@@ -793,13 +804,12 @@ mod tests {
         let err = cfg.validate().expect_err("non-http proxy");
         assert!(err.contains("network.proxy"), "{err}");
 
-        // SAFETY: these variables are only used by this test.
+        // SAFETY: this variable is only used by this test.
         unsafe {
             std::env::set_var("LLM_ROUTER_PROXY_TEST", "http://proxy.local:3128");
-            std::env::set_var("LLM_ROUTER_CA_TEST", "/tmp/extra-ca.pem");
         }
         cfg.network.proxy = "{env:LLM_ROUTER_PROXY_TEST}".to_string();
-        cfg.network.ca_file = "{env:LLM_ROUTER_CA_TEST}".to_string();
+        cfg.network.ca_file = "/tmp/extra-ca.pem".to_string();
         cfg.resolve_credentials(Path::new(".")).expect("resolve");
         assert_eq!(cfg.network.resolved_proxy, "http://proxy.local:3128");
         assert_eq!(cfg.network.resolved_ca_file, "/tmp/extra-ca.pem");
@@ -922,6 +932,27 @@ mod tests {
         cfg.resolve_credentials(Path::new("/etc/llm-router"))
             .expect("resolve");
         assert_eq!(cfg.network.resolved_ca_file, "/etc/llm-router/extra-ca.pem");
+    }
+
+    #[test]
+    fn ca_file_expands_home_and_ignores_templates() {
+        let home = std::env::home_dir().expect("home dir");
+        let mut cfg = Config::default();
+        cfg.network.ca_file = "~/certs/ca.pem".to_string();
+        cfg.resolve_credentials(Path::new("/etc/llm-router"))
+            .expect("resolve");
+        assert_eq!(
+            cfg.network.resolved_ca_file,
+            home.join("certs/ca.pem").to_string_lossy()
+        );
+
+        cfg.network.ca_file = "{env:HOME}/ca.pem".to_string();
+        cfg.resolve_credentials(Path::new("/etc/llm-router"))
+            .expect("resolve");
+        assert_eq!(
+            cfg.network.resolved_ca_file,
+            "/etc/llm-router/{env:HOME}/ca.pem"
+        );
     }
 
     /// Keeps `config.schema.json` in sync with the Rust definitions.
